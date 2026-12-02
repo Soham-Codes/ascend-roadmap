@@ -1,13 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import {
-  ChevronRight,
-  ChevronLeft,
   CheckCircle2,
   Circle,
   Plus,
-  AlertCircle,
+  Pencil,
   Target,
-  ExternalLink,
   X,
   GraduationCap
 } from 'lucide-react';
@@ -121,18 +118,55 @@ const PHASES_CONFIG = [
   },
 ];
 
-const PRIORITY_COLORS = {
+const PRIORITY_COLORS: Record<string, string> = {
   'Important': 'text-red-600 bg-red-50 border-red-100',
   'Moderate': 'text-amber-600 bg-amber-50 border-amber-100',
   'Less Important': 'text-slate-600 bg-slate-50 border-slate-100'
 };
 
+interface RoadmapTask {
+  id: string | number;
+  title: string;
+  phase_id: number;
+  is_completed: boolean;
+  priority: string;
+  planned_for?: string | null;
+}
+
+interface TaskDraft {
+  task: RoadmapTask | null;
+  title: string;
+  plannedFor: string;
+  moveToNextPhase: boolean;
+}
+
+function isPlannedDate(value: string) {
+  if (!/^[1-9]\d{3}-(0[1-9]|1[0-2])(?:-(0[1-9]|[12]\d|3[01]))?$/.test(value)) return false;
+  const date = value.length === 7 ? `${value}-01` : value;
+  const parsed = new Date(`${date}T00:00:00Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
+}
+
+function formatPlannedDate(value: string) {
+  if (!isPlannedDate(value)) return value;
+  const monthOnly = value.length === 7;
+  const date = new Date(`${monthOnly ? `${value}-01` : value}T00:00:00Z`);
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'long',
+    day: monthOnly ? undefined : 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC'
+  }).format(date);
+}
+
 export default function MasterRoadmap() {
   const [activePhase, setActivePhase] = useState(1);
-  const [tasks, setTasks] = useState<any[]>([]);
+  const [tasks, setTasks] = useState<RoadmapTask[]>([]);
   const [loading, setLoading] = useState(true);
-  const [isAddingTask, setIsAddingTask] = useState(false);
-  const [newTaskTitle, setNewTaskTitle] = useState('');
+  const [draft, setDraft] = useState<TaskDraft | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [moveNotice, setMoveNotice] = useState('');
 
   useEffect(() => {
     async function initRoadmap() {
@@ -188,8 +222,8 @@ export default function MasterRoadmap() {
     );
   }
 
-  const toggleTask = async (id: string, currentStatus: boolean) => {
-    if (id.startsWith('default-')) {
+  const toggleTask = async (id: RoadmapTask['id'], currentStatus: boolean) => {
+    if (String(id).startsWith('default-')) {
       // Local state only for default tasks until seeded
       setTasks(prev => prev.map(t => t.id === id ? { ...t, is_completed: !currentStatus } : t));
       return;
@@ -203,8 +237,8 @@ export default function MasterRoadmap() {
     }
   };
 
-  const updatePriority = async (id: string, priority: string) => {
-    if (id.startsWith('default-')) {
+  const updatePriority = async (id: RoadmapTask['id'], priority: string) => {
+    if (String(id).startsWith('default-')) {
       setTasks(prev => prev.map(t => t.id === id ? { ...t, priority } : t));
       return;
     }
@@ -217,33 +251,66 @@ export default function MasterRoadmap() {
     }
   };
 
-  const handleAddTask = async () => {
-    if (!newTaskTitle.trim()) return;
-    try {
-      const { data, error } = await supabase.from('roadmap_tasks').insert([
-        {
-          title: newTaskTitle,
-          phase_id: activePhase,
-          is_completed: false,
-          priority: 'Less Important'
-        }
-      ]).select();
+  const nextPhase = PHASES_CONFIG[PHASES_CONFIG.findIndex(phase => phase.id === activePhase) + 1];
 
-      if (error) throw error;
-      setNewTaskTitle('');
-      setIsAddingTask(false);
-      setTasks(prev => [...prev, ...(data || [])]);
-    } catch (e) {
-      console.error(e);
-      // Local fallback
-      setTasks(prev => [...prev, { id: Date.now().toString(), title: newTaskTitle, phase_id: activePhase, is_completed: false, priority: 'Less Important' }]);
-      setNewTaskTitle('');
-      setIsAddingTask(false);
+  function openTaskForm(task: RoadmapTask | null = null) {
+    setSaveError('');
+    setMoveNotice('');
+    setDraft({ task, title: task?.title ?? '', plannedFor: task?.planned_for ?? '', moveToNextPhase: false });
+  }
+
+  async function saveTask(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!draft || saving) return;
+    const { task, moveToNextPhase } = draft;
+    const title = draft.title.trim();
+    const plannedFor = draft.plannedFor.trim();
+    if (!title) return;
+    if (plannedFor && !isPlannedDate(plannedFor)) {
+      setSaveError('Enter a month as YYYY-MM or a valid date as YYYY-MM-DD.');
+      return;
     }
-  };
 
-  const deleteTask = async (id: string) => {
-    if (id.startsWith('default-')) {
+    const destination = task && moveToNextPhase ? nextPhase : undefined;
+    const values = {
+      title,
+      phase_id: destination?.id ?? activePhase,
+      // Keep existing databases usable for unplanned tasks before the column is added.
+      ...(plannedFor !== (task?.planned_for ?? '') && { planned_for: plannedFor || null })
+    };
+
+    setSaving(true);
+    setSaveError('');
+    try {
+      const table = supabase.from('roadmap_tasks');
+      const query = task
+        ? table.update(values).eq('id', task.id).eq('phase_id', task.phase_id)
+        : table.insert({ ...values, is_completed: false, priority: 'Less Important' });
+      const { data, error } = await query.select().single();
+      if (error) {
+        setSaveError(error.code === 'PGRST204'
+          ? 'Planned timing requires the roadmap task planning SQL migration.'
+          : error.message);
+        return;
+      }
+
+      setTasks(current => task
+        ? current.map(row => row.id === task.id ? { ...row, ...values } : row)
+        : [...current, data]);
+      setDraft(null);
+      if (destination) {
+        setActivePhase(destination.id);
+        setMoveNotice(`Task moved to Phase ${destination.id} · ${destination.title}.`);
+      }
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : 'Unexpected error.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const deleteTask = async (id: RoadmapTask['id']) => {
+    if (String(id).startsWith('default-')) {
       setTasks(prev => prev.filter(t => t.id !== id));
       return;
     }
@@ -281,7 +348,8 @@ export default function MasterRoadmap() {
         </div >
         <div className="flex gap-3">
           <button
-            onClick={() => setIsAddingTask(true)}
+            onClick={() => openTaskForm()}
+            disabled={draft !== null}
             className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-medium hover:bg-indigo-500 transition-colors"
           >
             <Plus size={16} />
@@ -297,7 +365,13 @@ export default function MasterRoadmap() {
             {PHASES_CONFIG.map((phase) => (
               <button
                 key={phase.id}
-                onClick={() => setActivePhase(phase.id)}
+                disabled={saving}
+                onClick={() => {
+                  if (phase.id === activePhase) return;
+                  setActivePhase(phase.id);
+                  setDraft(null);
+                  setMoveNotice('');
+                }}
                 className={cn(
                   "relative z-10 flex flex-col items-center gap-4 transition-all",
                   activePhase === phase.id ? "scale-110" : "opacity-50 hover:opacity-100"
@@ -348,25 +422,58 @@ export default function MasterRoadmap() {
               </span>
             </div >
 
-            {isAddingTask && (
-              <div className="flex gap-2 p-4 bg-slate-50 border border-indigo-200 rounded-2xl mb-6 animate-in fade-in slide-in-from-top-2 duration-200">
-                <input
-                  autoFocus
-                  type="text"
-                  value={newTaskTitle}
-                  onChange={(e) => setNewTaskTitle(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleAddTask()}
-                  placeholder="Add a custom task to this phase..."
-                  className="flex-1 bg-white border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-                <button onClick={handleAddTask} className="px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-bold hover:bg-indigo-500 transition-all">Add</button>
-                <button onClick={() => setIsAddingTask(false)} className="px-4 py-2 bg-slate-200 text-slate-600 rounded-xl text-sm font-bold hover:bg-slate-300 transition-all">Cancel</button>
-              </div >
+            {moveNotice && <p role="status" className="mb-4 text-sm font-medium text-indigo-700">{moveNotice}</p>}
+
+            {draft && (
+              <form onSubmit={saveTask} className="mb-6 rounded-2xl border border-indigo-200 bg-slate-50 p-4 text-slate-900">
+                <fieldset disabled={saving} className="space-y-4">
+                  <legend className="mb-3 font-bold">{draft.task ? 'Edit task' : 'Add custom task'}</legend>
+                  <label className="block space-y-1 text-sm font-medium">
+                    <span>Task title</span>
+                    <input
+                      autoFocus
+                      required
+                      value={draft.title}
+                      onChange={event => setDraft({ ...draft, title: event.target.value })}
+                      className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2"
+                    />
+                  </label>
+                  <label className="block space-y-1 text-sm font-medium">
+                    <span>Planned timing (optional)</span>
+                    <input
+                      value={draft.plannedFor}
+                      onChange={event => setDraft({ ...draft, plannedFor: event.target.value })}
+                      placeholder="YYYY-MM or YYYY-MM-DD"
+                      aria-describedby="roadmap-planned-timing-hint"
+                      className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2"
+                    />
+                    <span id="roadmap-planned-timing-hint" className="block text-xs font-normal text-slate-600">Enter a month or a specific date, for example 2027-03 or 2027-03-15.</span>
+                  </label>
+                  {draft.task && nextPhase && (
+                    <label className="flex items-start gap-2 text-sm font-medium">
+                      <input
+                        type="checkbox"
+                        checked={draft.moveToNextPhase}
+                        onChange={event => setDraft({ ...draft, moveToNextPhase: event.target.checked })}
+                        className="mt-1"
+                      />
+                      Move to Phase {nextPhase.id} · {nextPhase.title}
+                    </label>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <button type="submit" disabled={!draft.title.trim()} className="rounded-xl bg-indigo-600 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
+                      {saving ? 'Saving…' : draft.task ? 'Save changes' : 'Add task'}
+                    </button>
+                    <button type="button" onClick={() => setDraft(null)} className="rounded-xl bg-slate-200 px-4 py-2 text-sm font-bold text-slate-700">Cancel</button>
+                  </div>
+                </fieldset>
+                {saveError && <p role="alert" className="mt-3 text-sm text-red-700">Couldn’t save the task. {saveError}</p>}
+              </form>
             )}
 
             <div className="space-y-3">
               {getPhaseTasks().length > 0 ? getPhaseTasks().map((task) => (
-                <div key={task.id} className="flex items-center justify-between p-4 bg-white border border-slate-200 rounded-2xl hover:border-indigo-300 transition-all group shadow-sm">
+                <div key={task.id} className="flex flex-wrap items-center justify-between gap-3 p-4 bg-white border border-slate-200 rounded-2xl hover:border-indigo-300 transition-all group shadow-sm">
                   <div className="flex items-center gap-4">
                     <button onClick={() => toggleTask(task.id, task.is_completed)} className="transition-colors">
                       {task.is_completed ? (
@@ -375,10 +482,13 @@ export default function MasterRoadmap() {
                         <Circle size={20} className="text-slate-300 group-hover:text-indigo-400" />
                       )}
                     </button>
-                    <p className={cn(
-                      "text-sm transition-all",
-                      task.is_completed ? "text-slate-400 line-through" : "text-slate-700 font-medium"
-                    )}>{task.title}</p>
+                    <div>
+                      <p className={cn(
+                        "text-sm transition-all",
+                        task.is_completed ? "text-slate-400 line-through" : "text-slate-700 font-medium"
+                      )}>{task.title}</p>
+                      {task.planned_for && <p className="mt-1 text-xs text-slate-500">Planned for {formatPlannedDate(task.planned_for)}</p>}
+                    </div>
                   </div >
                   <div className="flex items-center gap-3">
                     <select
@@ -393,7 +503,13 @@ export default function MasterRoadmap() {
                       <option value="Moderate">Moderate</option>
                       <option value="Less Important">Less Important</option>
                     </select>
-                    <button onClick={() => deleteTask(task.id)} className="p-1 text-slate-300 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-all">
+                    {!String(task.id).startsWith('default-') && (
+                      <button type="button" disabled={draft !== null} onClick={() => openTaskForm(task)} aria-label={`Edit ${task.title}`} className="flex items-center gap-1 rounded-md p-1 text-xs font-medium text-indigo-600 hover:bg-indigo-50 disabled:opacity-50">
+                        <Pencil size={14} aria-hidden="true" />
+                        Edit
+                      </button>
+                    )}
+                    <button disabled={draft?.task?.id === task.id} onClick={() => deleteTask(task.id)} className="p-1 text-slate-300 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-all">
                       <X size={14} />
                     </button>
                   </div >
