@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   CheckCircle2,
   Circle,
@@ -137,7 +137,6 @@ interface TaskDraft {
   task: RoadmapTask | null;
   title: string;
   plannedFor: string;
-  moveToNextPhase: boolean;
 }
 
 function isPlannedDate(value: string) {
@@ -167,6 +166,7 @@ export default function MasterRoadmap() {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [moveNotice, setMoveNotice] = useState('');
+  const moveDialog = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
     async function initRoadmap() {
@@ -256,13 +256,12 @@ export default function MasterRoadmap() {
   function openTaskForm(task: RoadmapTask | null = null) {
     setSaveError('');
     setMoveNotice('');
-    setDraft({ task, title: task?.title ?? '', plannedFor: task?.planned_for ?? '', moveToNextPhase: false });
+    setDraft({ task, title: task?.title ?? '', plannedFor: task?.planned_for ?? '' });
   }
 
-  async function saveTask(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function saveTask(destination?: typeof nextPhase) {
     if (!draft || saving) return;
-    const { task, moveToNextPhase } = draft;
+    const { task } = draft;
     const title = draft.title.trim();
     const plannedFor = draft.plannedFor.trim();
     if (!title) return;
@@ -271,7 +270,6 @@ export default function MasterRoadmap() {
       return;
     }
 
-    const destination = task && moveToNextPhase ? nextPhase : undefined;
     const values = {
       title,
       phase_id: destination?.id ?? activePhase,
@@ -425,7 +423,10 @@ export default function MasterRoadmap() {
             {moveNotice && <p role="status" className="mb-4 text-sm font-medium text-indigo-700">{moveNotice}</p>}
 
             {draft && (
-              <form onSubmit={saveTask} className="mb-6 rounded-2xl border border-indigo-200 bg-slate-50 p-4 text-slate-900">
+              <form onSubmit={event => {
+                event.preventDefault();
+                void saveTask();
+              }} className="mb-6 rounded-2xl border border-indigo-200 bg-slate-50 p-4 text-slate-900">
                 <fieldset disabled={saving} className="space-y-4">
                   <legend className="mb-3 font-bold">{draft.task ? 'Edit task' : 'Add custom task'}</legend>
                   <label className="block space-y-1 text-sm font-medium">
@@ -449,21 +450,20 @@ export default function MasterRoadmap() {
                     />
                     <span id="roadmap-planned-timing-hint" className="block text-xs font-normal text-slate-600">Enter a month or a specific date, for example 2027-03 or 2027-03-15.</span>
                   </label>
-                  {draft.task && nextPhase && (
-                    <label className="flex items-start gap-2 text-sm font-medium">
-                      <input
-                        type="checkbox"
-                        checked={draft.moveToNextPhase}
-                        onChange={event => setDraft({ ...draft, moveToNextPhase: event.target.checked })}
-                        className="mt-1"
-                      />
-                      Move to Phase {nextPhase.id} · {nextPhase.title}
-                    </label>
-                  )}
                   <div className="flex flex-wrap gap-2">
                     <button type="submit" disabled={!draft.title.trim()} className="rounded-xl bg-indigo-600 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
                       {saving ? 'Saving…' : draft.task ? 'Save changes' : 'Add task'}
                     </button>
+                    {draft.task && nextPhase && (
+                      <button
+                        type="button"
+                        disabled={!draft.title.trim()}
+                        onClick={() => moveDialog.current?.showModal()}
+                        className="rounded-xl border border-indigo-300 bg-white px-4 py-2 text-sm font-bold text-indigo-700 disabled:opacity-50"
+                      >
+                        Move to next phase
+                      </button>
+                    )}
                     <button type="button" onClick={() => setDraft(null)} className="rounded-xl bg-slate-200 px-4 py-2 text-sm font-bold text-slate-700">Cancel</button>
                   </div>
                 </fieldset>
@@ -471,18 +471,46 @@ export default function MasterRoadmap() {
               </form>
             )}
 
+            {draft?.task && nextPhase && (
+              <dialog
+                ref={moveDialog}
+                aria-labelledby="roadmap-move-heading"
+                aria-describedby="roadmap-move-description"
+                className="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-slate-900 shadow-xl backdrop:bg-slate-900/50"
+              >
+                <h3 id="roadmap-move-heading" className="text-lg font-bold">Move this task?</h3>
+                <p id="roadmap-move-description" className="mt-2 break-words text-sm text-slate-600">
+                  Move “{draft.title.trim()}” from Phase {draft.task.phase_id} to Phase {nextPhase.id} · {nextPhase.title}?
+                  Any edits in this form will be saved with the move.
+                </p>
+                <form method="dialog" className="mt-5 flex justify-end gap-2">
+                  <button type="submit" className="rounded-xl bg-slate-100 px-4 py-2 text-sm font-bold text-slate-700">Cancel</button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      moveDialog.current?.close();
+                      void saveTask(nextPhase);
+                    }}
+                    className="rounded-xl bg-indigo-600 px-4 py-2 text-sm font-bold text-white"
+                  >
+                    Move
+                  </button>
+                </form>
+              </dialog>
+            )}
+
             <div className="space-y-3">
               {getPhaseTasks().length > 0 ? getPhaseTasks().map((task) => (
-                <div key={task.id} className="flex flex-wrap items-center justify-between gap-3 p-4 bg-white border border-slate-200 rounded-2xl hover:border-indigo-300 transition-all group shadow-sm">
-                  <div className="flex items-center gap-4">
-                    <button onClick={() => toggleTask(task.id, task.is_completed)} className="transition-colors">
+                <div key={task.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 p-3 sm:gap-4 sm:p-4 bg-white border border-slate-200 rounded-2xl hover:border-indigo-300 transition-all group shadow-sm">
+                  <div className="flex min-w-0 items-center gap-2 sm:gap-4">
+                    <button onClick={() => toggleTask(task.id, task.is_completed)} className="shrink-0 transition-colors">
                       {task.is_completed ? (
                         <CheckCircle2 size={20} className="text-emerald-500" />
                       ) : (
                         <Circle size={20} className="text-slate-300 group-hover:text-indigo-400" />
                       )}
                     </button>
-                    <div>
+                    <div className="min-w-0 break-words">
                       <p className={cn(
                         "text-sm transition-all",
                         task.is_completed ? "text-slate-400 line-through" : "text-slate-700 font-medium"
@@ -490,12 +518,12 @@ export default function MasterRoadmap() {
                       {task.planned_for && <p className="mt-1 text-xs text-slate-500">Planned for {formatPlannedDate(task.planned_for)}</p>}
                     </div>
                   </div >
-                  <div className="flex items-center gap-3">
+                  <div className="grid grid-cols-[6.5rem_2.75rem_auto] items-center gap-1 sm:gap-2">
                     <select
                       value={task.priority}
                       onChange={(e) => updatePriority(task.id, e.target.value)}
                       className={cn(
-                        "text-[10px] font-bold px-2 py-1 rounded-lg border outline-none transition-all",
+                        "w-full text-[10px] font-bold px-2 py-1 rounded-lg border outline-none transition-all",
                         PRIORITY_COLORS[task.priority] || "bg-slate-50 text-slate-500 border-slate-200"
                       )}
                     >
@@ -504,12 +532,12 @@ export default function MasterRoadmap() {
                       <option value="Less Important">Less Important</option>
                     </select>
                     {!String(task.id).startsWith('default-') && (
-                      <button type="button" disabled={draft !== null} onClick={() => openTaskForm(task)} aria-label={`Edit ${task.title}`} className="flex items-center gap-1 rounded-md p-1 text-xs font-medium text-indigo-600 hover:bg-indigo-50 disabled:opacity-50">
+                      <button type="button" disabled={draft !== null} onClick={() => openTaskForm(task)} aria-label={`Edit ${task.title}`} className="flex items-center gap-1 whitespace-nowrap rounded-md text-xs font-medium text-indigo-600 hover:bg-indigo-50 disabled:opacity-50">
                         <Pencil size={14} aria-hidden="true" />
                         Edit
                       </button>
                     )}
-                    <button disabled={draft?.task?.id === task.id} onClick={() => deleteTask(task.id)} className="p-1 text-slate-300 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-all">
+                    <button disabled={draft?.task?.id === task.id} onClick={() => deleteTask(task.id)} className="col-start-3 p-1 text-slate-300 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-all">
                       <X size={14} />
                     </button>
                   </div >
